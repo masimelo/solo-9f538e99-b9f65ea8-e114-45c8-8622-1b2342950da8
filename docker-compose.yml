@@ -1,0 +1,11 @@
+services:
+  modbus-rtu-lab:
+    build: .
+    image: modbus-rtu-lab:latest
+    container_name: modbus-rtu-lab
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    # 伪终端在容器内创建，不依赖宿主串口设备；只读镜像层不影响 /dev/pts
+    tmpfs:
+      - /tmp

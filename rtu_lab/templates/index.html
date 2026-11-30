@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Modbus RTU 电表联调台</title>
+<style>
+  :root {
+    --bg: #0f141b; --panel: #171e28; --line: #26313f; --text: #dbe4ee;
+    --muted: #8a98a8; --accent: #4ea1ff; --ok: #3ecf8e; --warn: #ffb648;
+    --bad: #ff6b6b; --chip: #1f2a38;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 14px 22px; border-bottom: 1px solid var(--line);
+           display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  .badge { padding: 2px 10px; border-radius: 12px; background: var(--chip);
+           border: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  .badge.on { color: var(--warn); border-color: var(--warn); }
+  main { display: grid; grid-template-columns: 430px 1fr; gap: 16px; padding: 16px 22px; }
+  .panel { background: var(--panel); border: 1px solid var(--line);
+           border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
+  .panel h2 { font-size: 14px; margin: 0 0 12px; color: var(--accent); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+  input[type=number], select {
+    width: 100%; background: #0d131b; color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  input.sm { width: 76px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { border: 1px solid var(--line); padding: 5px 7px; text-align: left; }
+  th { color: var(--muted); font-weight: 600; background: #121a24; }
+  .req-row input { background: #0d131b; color: var(--text); border: 1px solid var(--line);
+                   border-radius: 5px; padding: 4px 6px; }
+  button { background: var(--accent); color: #08111d; border: 0; border-radius: 6px;
+           padding: 7px 14px; font-weight: 600; cursor: pointer; }
+  button.ghost { background: var(--chip); color: var(--text); border: 1px solid var(--line); }
+  button.danger { background: transparent; color: var(--bad); border: 1px solid var(--bad); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .row-flex { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .reg-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px;
+              max-height: 220px; overflow: auto; }
+  .reg { background: var(--chip); border: 1px solid var(--line); border-radius: 5px;
+         padding: 4px; text-align: center; font-variant-numeric: tabular-nums; }
+  .reg .a { display: block; color: var(--muted); font-size: 10px; }
+  .reg .v { display: block; font-size: 12px; }
+  .reg.zero .v { color: var(--muted); }
+  .reg.nonzero .v { color: var(--ok); }
+  .status-ok { color: var(--ok); } .status-timeout, .status-exception, .status-bad_frame { color: var(--bad); }
+  .status-skipped { color: var(--warn); }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px;
+          word-break: break-all; }
+  .note { color: var(--muted); font-size: 12px; margin: 6px 0; }
+  .alert { border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
+  .alert.bad { background: #3a1d22; border: 1px solid var(--bad); }
+  .alert.warn { background: #3a2f17; border: 1px solid var(--warn); }
+  .alert.good { background: #163026; border: 1px solid var(--ok); }
+  .kv { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .kv .card { background: var(--chip); border: 1px solid var(--line);
+              border-radius: 8px; padding: 8px 10px; }
+  .kv .card b { display: block; font-size: 17px; font-variant-numeric: tabular-nums; }
+  .kv .card span { color: var(--muted); font-size: 11px; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12px; margin: 8px 0; }
+  .del { color: var(--bad); cursor: pointer; padding: 2px 8px; }
+  .pos-marker { color: var(--warn); font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Modbus RTU 电表联调台</h1>
+  <span class="badge">从站 1 · 9600 8N1 · 伪终端真实报文</span>
+  <span class="badge" id="nrBadge">清零回执：正常</span>
+  <span class="badge" id="clearBadge">表内状态：未清零</span>
+  <span style="flex:1"></span>
+  <button class="ghost" id="btnRefresh">刷新表内状态</button>
+  <button class="ghost" id="btnReset">重填读数（新批次）</button>
+</header>
+
+<main>
+  <section>
+    <div class="panel">
+      <h2>1. 样例表控制</h2>
+      <div class="row-flex">
+        <label style="margin:0"><input type="checkbox" id="noReply"> 清零后不回执（保留读数 / 停发后续读取）</label>
+      </div>
+      <details>
+        <summary>查看表内 64 个寄存器当前读数（初始值 = (地址+1)×100）</summary>
+        <div class="reg-grid" id="regGrid"></div>
+      </details>
+    </div>
+
+    <div class="panel">
+      <h2>2. FC03 读请求队列（最多 12 条，数量 1～16）</h2>
+      <table>
+        <thead><tr><th>#</th><th>起始地址</th><th>数量</th><th></th></tr></thead>
+        <tbody id="reqBody"></tbody>
+      </table>
+      <div class="row-flex" style="margin-top:10px">
+        <button class="ghost" id="btnAdd">+ 添加请求</button>
+        <button class="ghost" id="btnExample">载入演示队列</button>
+      </div>
+      <label>FC06 清零命令插入位置（在第 N 条请求之后，0 表示最前）：
+        <input type="number" id="clearPosition" min="0" max="12" value="2" class="sm">
+      </label>
+      <label><input type="checkbox" id="includeClear" checked> 本批包含清零命令（FC06 写寄存器 64）</label>
+    </div>
+
+    <div class="panel">
+      <h2>3. 串口限额</h2>
+      <div class="grid2">
+        <div><label>请求帧数上限</label><input type="number" id="maxFrames" min="1" value="5"></div>
+        <div><label>收发总字节上限</label><input type="number" id="maxBytes" min="1" value="120"></div>
+      </div>
+      <div class="grid2">
+        <div><label>应答超时（秒）</label><input type="number" id="timeout" min="0.1" step="0.1" value="0.6"></div>
+      </div>
+      <div class="row-flex" style="margin-top:12px">
+        <button id="btnPlan">仅规划校验</button>
+        <button id="btnRun">按可行方案实发</button>
+      </div>
+      <p class="note">无解时整批不发：不会触碰串口，也不会重置表内读数。</p>
+    </div>
+  </section>
+
+  <section>
+    <div id="alertBox"></div>
+    <div class="panel">
+      <h2>执行汇总</h2>
+      <div class="kv" id="summaryCards">
+        <div class="card"><b id="sFrames">—</b><span>实发请求帧</span></div>
+        <div class="card"><b id="sTx">—</b><span>发送字节</span></div>
+        <div class="card"><b id="sRx">—</b><span>接收字节</span></div>
+        <div class="card"><b id="sTotal">—</b><span>收发合计 / 上限</span></div>
+      </div>
+      <p class="note" id="planNote"></p>
+    </div>
+
+    <div class="panel">
+      <h2>逐条实收读数</h2>
+      <table>
+        <thead><tr><th>请求#</th><th>起址</th><th>数量</th><th>承载帧</th><th>状态</th><th>实收读数</th></tr></thead>
+        <tbody id="readingBody"><tr><td colspan="6" class="note">尚未执行</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <h2>实际收发帧明细</h2>
+      <table>
+        <thead><tr><th>帧#</th><th>类型</th><th>地址/数量</th><th>状态</th><th>发送（HEX）</th><th>接收（HEX）</th><th>字节</th></tr></thead>
+        <tbody id="frameBody"><tr><td colspan="7" class="note">尚未执行</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let reqSeq = 0;
+
+function addReq(start = "", qty = 1) {
+  const body = $("reqBody");
+  if (body.rows.length >= 12) { alert("最多 12 条读请求"); return; }
+  const tr = document.createElement("tr");
+  tr.className = "req-row";
+  tr.innerHTML = `<td class="idx"></td>
+    <td><input type="number" min="0" max="63" class="r-start" value="${start}"></td>
+    <td><input type="number" min="1" max="16" class="r-qty" value="${qty}"></td>
+    <td><span class="del">删除</span></td>`;
+  body.appendChild(tr);
+  renumber();
+}
+function renumber() {
+  [...$("reqBody").rows].forEach((tr, i) => (tr.querySelector(".idx").textContent = i + 1));
+  $("clearPosition").max = $("reqBody").rows.length;
+}
+$("reqBody").addEventListener("click", (e) => {
+  if (e.target.classList.contains("del")) { e.target.closest("tr").remove(); renumber(); }
+});
+$("btnAdd").onclick = () => addReq();
+$("btnExample").onclick = () => {
+  $("reqBody").innerHTML = "";
+  [[0, 4], [2, 3], [10, 5], [20, 8], [40, 16]].forEach(([s, q]) => addReq(s, q));
+  renumber();
+  $("clearPosition").value = 2;
+};
+addReq(0, 4); addReq(2, 3); addReq(10, 5); renumber();
+
+function collectPayload() {
+  const requests = [...$("reqBody").rows].map((tr) => ({
+    start: tr.querySelector(".r-start").value,
+    qty: tr.querySelector(".r-qty").value,
+  }));
+  return {
+    requests,
+    include_clear: $("includeClear").checked,
+    clear_position: Number($("clearPosition").value),
+    max_frames: Number($("maxFrames").value),
+    max_bytes: Number($("maxBytes").value),
+    timeout: Number($("timeout").value),
+    no_reply: $("noReply").checked,
+  };
+}
+
+function validatePayload(p) {
+  if (!p.requests.length) return "请至少添加一条 FC03 读请求";
+  for (const [i, r] of p.requests.entries()) {
+    if (r.start === "" || r.qty === "") return `第 ${i + 1} 条请求的地址和数量不能为空`;
+    const s = Number(r.start), q = Number(r.qty);
+    if (!Number.isInteger(s) || !Number.isInteger(q)) return `第 ${i + 1} 条请求必须是整数`;
+    if (s < 0 || s > 63) return `第 ${i + 1} 条请求起始地址应在 0..63`;
+    if (q < 1 || q > 16) return `第 ${i + 1} 条请求数量应在 1..16`;
+    if (s + q > 64) return `第 ${i + 1} 条请求超出 64 个读数寄存器`;
+  }
+  if (!Number.isFinite(p.max_frames) || p.max_frames < 1) return "请求帧数上限必须为正整数";
+  if (!Number.isFinite(p.max_bytes) || p.max_bytes < 1) return "收发总字节上限必须为正整数";
+  if (p.include_clear && (p.clear_position < 0 || p.clear_position > p.requests.length))
+    return `清零位置应在 0..${p.requests.length} 之间`;
+  return null;
+}
+
+function showAlert(kind, text) {
+  $("alertBox").innerHTML = `<div class="alert ${kind}">${text}</div>`;
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+async function postJson(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+                               body: JSON.stringify(body) });
+  return r.json();
+}
+
+$("noReply").onchange = async () => {
+  await postJson("/api/meter/no_reply", { no_reply: $("noReply").checked });
+  refreshMeter();
+};
+$("btnReset").onclick = async () => { await postJson("/api/meter/reset", {}); refreshMeter(); };
+$("btnRefresh").onclick = refreshMeter;
+
+async function refreshMeter() {
+  const m = await (await fetch("/api/meter")).json();
+  $("nrBadge").textContent = "清零回执：" + (m.no_reply ? "关闭（不回执）" : "正常");
+  $("nrBadge").classList.toggle("on", m.no_reply);
+  $("clearBadge").textContent = "表内状态：" + (m.cleared ? "已清零" : "读数有效");
+  $("clearBadge").classList.toggle("on", m.cleared);
+  $("regGrid").innerHTML = m.registers.map((v, i) =>
+    `<div class="reg ${v ? "nonzero" : "zero"}"><span class="a">${i}</span><span class="v">${v}</span></div>`
+  ).join("");
+}
+
+function renderPlanNote(plan) {
+  if (!plan.feasible) {
+    const b = plan.best_effort || {};
+    $("planNote").innerHTML = `无解：${esc(plan.reason)}` +
+      (b.total_bytes !== undefined ? `（最优尝试：${b.request_frame_count} 帧 / 收${b.rx_bytes} 发${b.tx_bytes} 共 ${b.total_bytes} 字节）` : "");
+    return;
+  }
+  const parts = plan.frames.map((f, i) => {
+    if (f.kind === "clear") return `<span class="pos-marker">帧${i + 1}=FC06清零</span>`;
+    return `帧${i + 1}:读[${f.start}..${f.start + f.qty - 1}]←请求${f.covers.map((c) => c + 1).join(",")}`;
+  });
+  $("planNote").innerHTML = `规划通过：${plan.request_frame_count} 帧，收发共 ${plan.total_bytes} 字节（发 ${plan.tx_bytes} / 收 ${plan.rx_bytes}）。<br>${parts.join("；")}`;
+}
+
+$("btnPlan").onclick = async () => {
+  const payload = collectPayload();
+  const err = validatePayload(payload);
+  if (err) { showAlert("bad", err); return; }
+  const plan = await postJson("/api/batch/plan", payload);
+  if (plan.feasible) showAlert("good", "方案可行，限额内可完成整批。");
+  else showAlert("bad", "方案不可行：" + esc(plan.reason));
+  renderPlanNote(plan);
+};
+
+$("btnRun").onclick = async () => {
+  const payload = collectPayload();
+  const err = validatePayload(payload);
+  if (err) { showAlert("bad", err); return; }
+  $("btnRun").disabled = true;
+  try {
+    const res = await postJson("/api/batch/run", payload);
+    if (res.status === "error") {
+      showAlert("bad", esc(res.reason));
+      return;
+    }
+    if (res.status === "infeasible") {
+      showAlert("bad", "整批不发：" + esc(res.plan.reason));
+      renderPlanNote(res.plan);
+      return;
+    }
+    if (res.status === "clear_unconfirmed") {
+      showAlert("warn", "清零未确认：FC06 无回执，表内读数保留，后续读取已停发并标记。");
+    } else {
+      showAlert("good", "整批完成：所有帧在限额内实发并收到应答。");
+    }
+    renderResult(res);
+  } finally {
+    $("btnRun").disabled = false;
+    refreshMeter();
+  }
+};
+
+function renderResult(res) {
+  renderPlanNote(res.plan);
+  const s = res.summary;
+  $("sFrames").textContent = `${s.frames_sent}/${s.request_frame_count}`;
+  $("sTx").textContent = s.tx_bytes;
+  $("sRx").textContent = s.rx_bytes;
+  $("sTotal").textContent = `${s.total_bytes}/${s.max_bytes}`;
+
+  $("readingBody").innerHTML = res.readings.length
+    ? res.readings.map((r) => `<tr>
+        <td>${r.request_index}</td><td>${r.start}</td><td>${r.qty}</td>
+        <td>帧${r.frame_seq}</td>
+        <td class="status-${r.status}">${r.status === "ok" ? "成功" : esc(r.status)}</td>
+        <td class="mono">[${(r.values || []).join(", ")}]</td></tr>`).join("")
+    : `<tr><td colspan="6" class="note">无实收读数（清零未确认后停发）</td></tr>`;
+
+  $("frameBody").innerHTML = res.frames.map((f) => {
+    const addr = f.kind === "clear" ? `寄存器64=0` : `${f.start} × ${f.qty}`;
+    const cover = f.covers.length ? `（请求${f.covers.map((c) => c + 1).join(",")}）` : "";
+    const st = { ok: "成功", timeout: "超时无回执", exception: "异常应答",
+                 bad_frame: "坏帧", skipped: "停发跳过" }[f.status] || f.status;
+    return `<tr>
+      <td>${f.seq}</td>
+      <td>${f.kind === "clear" ? "FC06 清零" : "FC03 读"}</td>
+      <td>${addr}${cover}</td>
+      <td class="status-${f.status}">${st}${f.detail ? "<br><span class='note'>" + esc(f.detail) + "</span>" : ""}</td>
+      <td class="mono">${esc(f.tx_hex || "—")}</td>
+      <td class="mono">${esc(f.rx_hex || "—")}</td>
+      <td>${f.tx_bytes}/${f.rx_bytes}</td></tr>`;
+  }).join("");
+}
+refreshMeter();
+</script>
+</body>
+</html>
