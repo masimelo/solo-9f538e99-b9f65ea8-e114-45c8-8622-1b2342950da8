@@ -4,6 +4,8 @@
 - 控制寄存器 64：FC06 写入任意值即把读数区全部清零，正常模式原样回执；
 - no_reply 模式下该 FC06 不回执且不清零（模拟链路/从站故障），
   主站收不到应答，读数保留，后续读取停止下发；
+- 一次性读故障注入（configure_fault）：仅对武装后的**第一笔 FC03** 生效，
+  "late" 延迟发送首包应答、"lost" 直接丢弃首包应答，用后自动解除；
 - 从站线程按 Modbus 长度规则收帧（FC03/FC06 主站请求固定 8 字节），
   带 CRC16 校验，坏帧直接丢弃。
 """
@@ -30,10 +32,17 @@ class SampleMeter:
         self.baudrate = baudrate
         self._seed = seed
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()  # 串行化 pty 写入（含迟到定时器线程）
         self._stop = threading.Event()
+        self._timers: list[threading.Thread] = []
         self.registers = [0] * modbus.REGISTER_COUNT
         self.no_reply = False
         self.cleared = False
+        # 一次性读故障注入（仅作用于武装后的第一笔 FC03）
+        self.fault_mode = "off"        # off / late / lost
+        self.fault_delay = 0.0
+        self.late_injected = 0         # 已触发的“首包迟到”次数
+        self.lost_injected = 0         # 已触发的“首包丢失”次数
         # 从站侧统计
         self.frames_seen = 0          # 收到的有效请求帧数（CRC 正确且寻址本机）
         self.crc_errors = 0           # CRC 错误丢弃的帧数
@@ -70,9 +79,34 @@ class SampleMeter:
             self.crc_errors = 0
             self.clears_received = 0
             self.clears_acknowledged = 0
+            self.late_injected = 0
+            self.lost_injected = 0
+        # 清理已结束的迟到定时器线程引用（保留仍在等待的）
+        self._timers = [t for t in self._timers if t.is_alive()]
 
     def set_no_reply(self, value: bool) -> None:
         self.no_reply = bool(value)
+
+    def configure_fault(self, mode: str, delay: float = 0.0) -> None:
+        """武装一次性首包故障：mode 为 off/late/lost，用后自动解除。
+
+        late：首笔 FC03 的应答延迟 delay 秒再发（模拟首包迟到）；
+        lost：首笔 FC03 的应答直接丢弃（模拟首包丢失）。
+        """
+        if mode not in ("off", "late", "lost"):
+            raise ValueError(f"未知故障模式：{mode}")
+        delay = float(delay)
+        if delay < 0:
+            raise ValueError("故障延迟不能为负")
+        with self._lock:
+            self.fault_mode = mode
+            self.fault_delay = delay if mode == "late" else 0.0
+
+    def disarm_fault(self) -> None:
+        """解除尚未触发的故障武装（普通批次入口调用，避免故障泄漏到普通批次）。"""
+        with self._lock:
+            self.fault_mode = "off"
+            self.fault_delay = 0.0
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -81,6 +115,10 @@ class SampleMeter:
                 "baudrate": self.baudrate,
                 "no_reply": self.no_reply,
                 "cleared": self.cleared,
+                "fault_mode": self.fault_mode,
+                "fault_delay": self.fault_delay,
+                "late_injected": self.late_injected,
+                "lost_injected": self.lost_injected,
                 "registers": list(self.registers),
                 "stats": {
                     "frames_seen": self.frames_seen,
@@ -92,6 +130,8 @@ class SampleMeter:
 
     def close(self) -> None:
         self._stop.set()
+        for timer in list(self._timers):
+            timer.join(timeout=2)
         try:
             self.port.close()
         except Exception:
@@ -163,16 +203,47 @@ class SampleMeter:
 
     def _handle_read(self, frame: bytes) -> None:
         start, qty = (frame[2] << 8) | frame[3], (frame[4] << 8) | frame[5]
-        end = start + qty
-        if not 1 <= qty <= modbus.MAX_READ_QTY or end > modbus.REGISTER_COUNT:
+        if not 1 <= qty <= modbus.MAX_READ_QTY or start + qty > modbus.REGISTER_COUNT:
             self._send(modbus.exception_response(
                 self.slave_id, 0x03, modbus.EXC_ILLEGAL_ADDRESS))
             return
         with self._lock:
-            values = list(self.registers[start:end])
+            values = list(self.registers[start:start + qty])
         body = bytes((self.slave_id, 0x03, 2 * qty))
         body += b"".join(v.to_bytes(2, "big") for v in values)
-        self._send(modbus.append_crc(body))
+        response = modbus.append_crc(body)
+
+        # 一次性首包故障：仅对武装后的第一笔 FC03 生效，用后自动解除
+        with self._lock:
+            mode = self.fault_mode
+            delay = self.fault_delay
+            if mode in ("late", "lost"):
+                self.fault_mode = "off"
+                self.fault_delay = 0.0
+                if mode == "late":
+                    self.late_injected += 1
+                else:
+                    self.lost_injected += 1
+        if mode == "lost":
+            return  # 模拟首包丢失：不发应答
+        if mode == "late":
+            # 模拟首包迟到：用独立定时器线程延迟发送，避免阻塞从站主循环，
+            # 使主站在迟到窗口内发出的续读请求仍能被即时处理（贴近真实链路：
+            # 迟到的首包与新事务可在链路上并存）。
+            timer = threading.Thread(
+                target=self._delayed_send, args=(response, delay),
+                name="late-first-packet", daemon=True,
+            )
+            self._timers.append(timer)
+            timer.start()
+            return
+        self._send(response)
+
+    def _delayed_send(self, frame: bytes, delay: float) -> None:
+        time.sleep(delay)
+        if self._stop.is_set():
+            return
+        self._send(frame)
 
     def _handle_write(self, frame: bytes) -> None:
         address = (frame[2] << 8) | frame[3]
@@ -194,8 +265,10 @@ class SampleMeter:
         _ = value  # 清零不关心写入值
 
     def _send(self, frame: bytes) -> None:
-        try:
-            os.write(self.slave_fd, frame)
-            time.sleep(_FRAME_GAP)
-        except OSError:
-            pass
+        # 加发送锁：迟到定时器线程与主循环线程都可能写 pty，保证一帧不被截断
+        with self._send_lock:
+            try:
+                os.write(self.slave_fd, frame)
+                time.sleep(_FRAME_GAP)
+            except OSError:
+                pass

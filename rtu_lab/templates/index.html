@@ -122,6 +122,47 @@
       </div>
       <p class="note">无解时整批不发：不会触碰串口，也不会重置表内读数。</p>
     </div>
+
+    <div class="panel" id="rereadPanel">
+      <h2>4. 超时续读专窗（两笔 FC03 + 首包迟到/丢失）</h2>
+      <p class="note">
+        首读超时即记失败，续读时限从超时点起算；风险窗（首包最晚到达时刻）内只发
+        <b>应答长度与首读不同</b>的续读，否则等过风险窗再发等长续读。续读最多一帧，
+        可顺带读相邻寄存器；等待占用时限，字节上限只算这笔续读的收发。
+      </p>
+      <table>
+        <thead><tr><th>笔#</th><th>起始地址</th><th>数量</th></tr></thead>
+        <tbody id="rrBody">
+          <tr><td>1</td><td><input type="number" id="rr1Start" min="0" max="63" value="0"></td>
+              <td><input type="number" id="rr1Qty" min="1" max="16" value="4"></td></tr>
+          <tr><td>2</td><td><input type="number" id="rr2Start" min="0" max="63" value="10"></td>
+              <td><input type="number" id="rr2Qty" min="1" max="16" value="2"></td></tr>
+        </tbody>
+      </table>
+      <div class="grid2" style="margin-top:10px">
+        <div><label>首读应答超时（秒）</label><input type="number" id="rrFirstTimeout" min="0.05" step="0.05" value="0.4"></div>
+        <div><label>迟到包最晚到达时刻（秒，自首读发出起算）</label><input type="number" id="rrLateDeadline" min="0.05" step="0.05" value="1.2"></div>
+      </div>
+      <div class="grid2">
+        <div><label>续读时限（秒，从首读超时点起算）</label><input type="number" id="rrSeconds" min="0.05" step="0.05" value="2.0"></div>
+        <div><label>续读收发字节上限（仅算这笔续读）</label><input type="number" id="rrBytes" min="1" value="80"></div>
+      </div>
+      <label>样例表首包故障（一次性，仅作用于下一笔 FC03）：
+        <select id="rrFaultMode">
+          <option value="off">关闭（首读正常应答）</option>
+          <option value="late">首包迟到（按下方延迟后到达）</option>
+          <option value="lost">首包丢失（不应答）</option>
+        </select>
+      </label>
+      <div class="grid2">
+        <div><label>迟到延迟（秒，仅迟到模式）</label><input type="number" id="rrFaultDelay" min="0.05" step="0.05" value="0.9"></div>
+      </div>
+      <div class="row-flex" style="margin-top:12px">
+        <button id="btnReread">执行超时续读联调</button>
+        <button class="ghost" id="btnRereadLate">填入迟到样例</button>
+        <button class="ghost" id="btnRereadLost">填入丢失样例</button>
+      </div>
+    </div>
   </section>
 
   <section>
@@ -152,9 +193,32 @@
         <tbody id="frameBody"><tr><td colspan="7" class="note">尚未执行</td></tr></tbody>
       </table>
     </div>
+
+    <div class="panel">
+      <h2>超时续读结果</h2>
+      <div id="rrAlert"></div>
+      <div class="kv" id="rrCards" style="grid-template-columns: repeat(5, 1fr);">
+        <div class="card"><b id="rrStatus">—</b><span>续读状态</span></div>
+        <div class="card"><b id="rrUsedBytes">—</b><span>续读收发 / 上限</span></div>
+        <div class="card"><b id="rrUsedTime">—</b><span>续读耗时 / 时限</span></div>
+        <div class="card"><b id="rrDropped">—</b><span>丢弃迟到包</span></div>
+        <div class="card"><b id="rrFrame">—</b><span>续读帧 起址×数量</span></div>
+      </div>
+      <h2 style="margin-top:14px">续读实收读数（按请求切片）</h2>
+      <table>
+        <thead><tr><th>笔#</th><th>起址</th><th>数量</th><th>数据来源</th><th>状态</th><th>实收读数</th></tr></thead>
+        <tbody id="rrReadingBody"><tr><td colspan="6" class="note">尚未执行续读</td></tr></tbody>
+      </table>
+      <h2 style="margin-top:14px">实际收发时刻与事件流</h2>
+      <table>
+        <thead><tr><th>时刻 t(s)</th><th>墙钟</th><th>事件</th><th>说明</th><th>发送 HEX</th><th>接收 HEX</th></tr></thead>
+        <tbody id="rrEventBody"><tr><td colspan="6" class="note">尚未执行续读</td></tr></tbody>
+      </table>
+    </div>
   </section>
 </main>
 
+{% raw %}
 <script>
 const $ = (id) => document.getElementById(id);
 let reqSeq = 0;
@@ -333,7 +397,124 @@ function renderResult(res) {
       <td>${f.tx_bytes}/${f.rx_bytes}</td></tr>`;
   }).join("");
 }
+
+// ---------------- 超时续读专窗 ----------------
+const RR_EVENT_NAME = {
+  first_tx: "首读发出", first_rx: "首读应答", first_timeout: "首读超时",
+  reread_wait: "等待风险窗", reread_decision: "续读决策",
+  reread_tx: "续读发出", reread_rx: "续读应答", reread_bad: "续读坏帧",
+  late_dropped: "丢弃迟到包", late_partial: "丢弃碎片",
+  reread_failed: "续读失败", second_tx: "第二笔发出", second_rx: "第二笔应答",
+  second_timeout: "第二笔超时",
+};
+const RR_STATUS = {
+  first_ok: ["good", "首读正常，未触发续读"],
+  reread_ok: ["good", "续读成功取齐"],
+  reread_failed: ["bad", "续读失败"],
+  error: ["bad", "参数错误"],
+};
+
+function collectRereadPayload() {
+  return {
+    requests: [
+      { start: $("rr1Start").value, qty: $("rr1Qty").value },
+      { start: $("rr2Start").value, qty: $("rr2Qty").value },
+    ],
+    first_timeout: Number($("rrFirstTimeout").value),
+    reread_seconds: Number($("rrSeconds").value),
+    reread_bytes: Number($("rrBytes").value),
+    late_deadline: Number($("rrLateDeadline").value),
+    fault_mode: $("rrFaultMode").value,
+    fault_delay: Number($("rrFaultDelay").value),
+  };
+}
+
+function validateReread(p) {
+  for (const [i, r] of p.requests.entries()) {
+    const s = Number(r.start), q = Number(r.qty);
+    if (!Number.isInteger(s) || s < 0 || s > 63) return `第 ${i + 1} 笔起址应在 0..63`;
+    if (!Number.isInteger(q) || q < 1 || q > 16) return `第 ${i + 1} 笔数量应在 1..16`;
+    if (s + q > 64) return `第 ${i + 1} 笔超出 64 个寄存器`;
+  }
+  for (const k of ["first_timeout", "reread_seconds", "reread_bytes",
+                   "late_deadline", "fault_delay"]) {
+    if (!Number.isFinite(p[k]) || p[k] < 0) return `${k} 必须是非负数字`;
+  }
+  if (p.first_timeout <= 0 || p.reread_seconds <= 0 ||
+      p.reread_bytes <= 0 || p.late_deadline <= 0)
+    return "超时、时限、字节上限、最晚到达时刻必须为正数";
+  if (p.late_deadline < p.first_timeout)
+    return "迟到包最晚到达时刻不能早于首读应答超时";
+  if (p.fault_mode === "late" && p.fault_delay <= 0)
+    return "首包迟到模式需要大于 0 的迟到延迟";
+  return null;
+}
+
+$("btnRereadLate").onclick = () => {
+  $("rrFaultMode").value = "late"; $("rrFaultDelay").value = "1.1";
+  $("rrFirstTimeout").value = "0.4"; $("rrLateDeadline").value = "1.2";
+  $("rrSeconds").value = "2.0"; $("rrBytes").value = "80";
+};
+$("btnRereadLost").onclick = () => {
+  $("rrFaultMode").value = "lost"; $("rrFaultDelay").value = "0";
+};
+
+$("btnReread").onclick = async () => {
+  const p = collectRereadPayload();
+  const err = validateReread(p);
+  if (err) { $("rrAlert").innerHTML = `<div class="alert bad">${esc(err)}</div>`; return; }
+  $("btnReread").disabled = true;
+  try {
+    const res = await postJson("/api/reread/run", p);
+    renderReread(res);
+  } finally {
+    $("btnReread").disabled = false;
+    refreshMeter();
+  }
+};
+
+function renderReread(res) {
+  const [kind, label] = RR_STATUS[res.status] || ["warn", res.status];
+  const reason = res.reason ? `：${esc(res.reason)}` : "";
+  $("rrAlert").innerHTML = `<div class="alert ${kind}">${esc(label)}${reason}</div>`;
+
+  const u = res.usage;
+  $("rrStatus").textContent = label;
+  if (u) {
+    $("rrUsedBytes").textContent = `${u.reread_bytes}/${u.reread_bytes_limit}`;
+    $("rrUsedTime").textContent =
+      `${u.reread_elapsed_seconds == null ? "—" : u.reread_elapsed_seconds}/${u.reread_seconds_limit}`;
+    $("rrDropped").textContent = u.late_frames_dropped;
+    $("rrFrame").textContent = u.reread_sent
+      ? `${u.reread_start}×${u.reread_qty}` : "未发";
+  } else {
+    ["rrUsedBytes", "rrUsedTime", "rrDropped", "rrFrame"]
+      .forEach((id) => ($(id).textContent = "—"));
+  }
+
+  $("rrReadingBody").innerHTML = res.readings.length
+    ? res.readings.map((r) => `<tr>
+        <td>${r.request_index}</td><td>${r.start}</td><td>${r.qty}</td>
+        <td>${{ first: "首读", second: "第二笔", reread: "续读切片" }[r.source] || r.source}</td>
+        <td class="status-${r.status}">${r.status === "ok" ? "成功" : esc(r.status)}</td>
+        <td class="mono">[${(r.values || []).join(", ")}]</td></tr>`).join("")
+    : `<tr><td colspan="6" class="note">无实收读数</td></tr>`;
+
+  $("rrEventBody").innerHTML = res.events.length
+    ? res.events.map((e) => {
+        const isDrop = e.name === "late_dropped";
+        return `<tr${isDrop ? ' style="background:#3a2f17"' : ""}>
+          <td>${e.t.toFixed(4)}</td><td>${esc(e.wall || "")}</td>
+          <td class="${isDrop ? "status-skipped" : ""}">${esc(RR_EVENT_NAME[e.name] || e.name)}</td>
+          <td>${esc(e.detail || "")}</td>
+          <td class="mono">${esc(e.tx_hex || "—")}</td>
+          <td class="mono">${esc(e.rx_hex || "—")}</td></tr>`;
+      }).join("")
+    : `<tr><td colspan="6" class="note">无事件</td></tr>`;
+}
+
 refreshMeter();
 </script>
+{% endraw %}
 </body>
 </html>

@@ -37,6 +37,9 @@ class BatchService:
 
         # 可行：每批开始重填非零读数，并应用无回执开关
         self.meter.set_no_reply(bool(payload.get("no_reply", False)))
+        # 解除可能尚未触发的首包故障武装：普通批次只认自己的应答，
+        # 不允许续读专窗遗留的故障注入影响本批
+        self.meter.disarm_fault()
         self.meter.reset_readings()
         self.port.reset_input_buffer()
 
